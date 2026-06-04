@@ -29,6 +29,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "0.0.0.0";
 const BASE = process.env.PUBLIC_BASE_URL || "";
+const CHECKOUT_BASE = process.env.INKRESS_CHECKOUT_BASE || "https://dev.inkress.com";
 
 for (const k of ["OAUTH_CLIENT_ID", "OAUTH_CLIENT_SECRET", "INKRESS_API_BASE"]) {
   if (!process.env[k]) {
@@ -66,6 +67,11 @@ CREATE TABLE IF NOT EXISTS requests (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS beneficiaries_contact_uidx ON beneficiaries (merchant_id, contact) WHERE contact IS NOT NULL;
 CREATE INDEX IF NOT EXISTS requests_status_idx ON requests (merchant_id, status);
+CREATE TABLE IF NOT EXISTS merchant_meta (
+  merchant_id bigint PRIMARY KEY,
+  username    text,
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
 `;
 
 const app = express();
@@ -100,6 +106,8 @@ const custName = (c) =>
 app.get("/api/overview", core.requireSession, async (req, res) => {
   try {
     const mid = req.session.merchantId;
+    const _m = req.session.data?.merchant || req.session.merchant || {};
+    if (_m.username) await db.run("INSERT INTO merchant_meta (merchant_id, username) VALUES ($1,$2) ON CONFLICT (merchant_id) DO UPDATE SET username=$2, updated_at=now()", [mid, _m.username]).catch(() => {});
     const stats = await db.one(
       `SELECT
          (SELECT count(*) FROM beneficiaries WHERE merchant_id=$1) AS beneficiaries,
@@ -252,20 +260,35 @@ app.get("/sponsor/:token", async (req, res) => {
       <input name=sponsor_name required value="${esc(r.sponsor_name || "")}" placeholder="e.g. Aunt Marcia">
       <label>Your email or phone</label>
       <input name=sponsor_contact value="${esc(r.sponsor_contact || "")}" placeholder="So the store can reach you">
-      <button type=submit>I'll cover this</button>
+      <button type=submit>Continue to payment</button>
     </form>
-    <div class=row><span>Secured by</span><span>Pay-on-behalf</span></div>`));
+    <div class=row><span>Secure checkout by</span><span>Inkress</span></div>`));
 });
 
 app.post("/sponsor/:token", async (req, res) => {
-  const r = await db.one("SELECT * FROM requests WHERE token=$1", [req.params.token]);
+  const r = await db.one("SELECT r.*, b.name AS beneficiary FROM requests r JOIN beneficiaries b ON b.id=r.beneficiary_id WHERE r.token=$1", [req.params.token]);
   if (!r) return res.status(404).send(page("<h1>Link not found</h1>"));
   if (r.status === "funded" || r.status === "cancelled") return res.send(page("<h1>Thank you</h1><p class=muted>This request is already closed.</p>"));
   const name = String(req.body?.sponsor_name || "").slice(0, 120).trim();
   const contact = String(req.body?.sponsor_contact || "").slice(0, 120).trim() || null;
   if (!name) return res.status(400).send(page("<h1>Name needed</h1><p class=muted>Please go back and enter your name.</p>"));
   await db.run("UPDATE requests SET status='pledged', sponsor_name=$2, sponsor_contact=$3, pledged_at=now() WHERE id=$1", [r.id, name, contact]);
-  res.send(page(`<h1>Thank you, ${esc(name)} 💛</h1><p class=muted>Your pledge to cover ${esc(money(r.amount, r.currency))} has been sent to the store. They'll be in touch to complete it.</p>`));
+  // Send the sponsor to a REAL Inkress hosted checkout so they actually pay —
+  // the order lands in the merchant's account. Needs only the merchant's public
+  // username (captured on merchant_meta when they open the app).
+  const meta = await db.one("SELECT username FROM merchant_meta WHERE merchant_id=$1", [r.merchant_id]);
+  if (meta?.username) {
+    const orderData = {
+      total: Number(r.amount),
+      currency_code: r.currency || "JMD",
+      title: `Sponsorship for ${r.beneficiary}`,
+      reference_id: `pob-${r.token}`,
+      customer: { first_name: name, ...(contact && contact.includes("@") ? { email: contact } : contact ? { phone: contact } : {}) },
+    };
+    const orderToken = Buffer.from(JSON.stringify(orderData), "utf8").toString("base64");
+    return res.redirect(`${CHECKOUT_BASE}/merchants/${encodeURIComponent(meta.username)}/order?order_token=${orderToken}`);
+  }
+  res.send(page(`<h1>Thank you, ${esc(name)} 💛</h1><p class=muted>Your pledge to cover ${esc(money(r.amount, r.currency))} has been recorded. The store will be in touch to complete it.</p>`));
 });
 
 app.listen(PORT, HOST, () => console.log(`[pay-on-behalf] listening on ${HOST}:${PORT}`));
